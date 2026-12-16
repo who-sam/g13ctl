@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "g13ctl"
+version = "0.1.0"
+description = "Logitech G13 control daemon, CLI and GTK4 GUI for Linux"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["evdev>=1.6"]
+
+[project.optional-dependencies]
+image = ["pillow"]
+
+[project.scripts]
+g13ctld = "g13ctl.daemon:main"
+g13ctl = "g13ctl.cli:main"
+g13ctl-gui = "g13ctl.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"g13ctl.lcd" = ["font/*.bdf", "font/LICENSE.spleen"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

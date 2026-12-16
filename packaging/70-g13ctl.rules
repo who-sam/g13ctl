@@ -1,0 +1,16 @@
+# g13ctl — Logitech G13 (046d:c21c)
+# Grants the *active seat user* (systemd-logind ACLs, removed on logout) access
+# to the G13 only. No group membership required.
+
+# LCD (raw HID output reports)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c21c", TAG+="uaccess"
+
+# G-keys / thumbstick evdev nodes
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c21c", TAG+="uaccess"
+
+# Virtual output device for remapped keys / mouse
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+
+# G13 LED attributes (sysfs attributes can't receive uaccess ACLs).
+# Only affects brightness/colour of the G13's own LEDs.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="g13:*", RUN+="/bin/sh -c 'chmod 0666 /sys%p/brightness; [ -e /sys%p/multi_intensity ] && chmod 0666 /sys%p/multi_intensity; true'"
