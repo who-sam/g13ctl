@@ -110,23 +110,78 @@ class TestLcdPack(unittest.TestCase):
         self.assertNotEqual(f_paused.px, f_running.px)
         self.assertEqual(sm.pomodoro.remaining(110.0), 25 * 60 - 10)
 
-        # ► selects the duration button, click cycles 25m -> 30m
+        # ►► selects the duration button, click cycles 25m -> 30m and keeps
+        # the 11 s already done
         sm.navigate("right", now=111.0)
-        self.assertEqual(sm.pomodoro.selected_idx, 1)
+        sm.navigate("right", now=111.0)
+        self.assertEqual(sm.pomodoro.selected_idx, 2)
         sm.navigate("click", now=111.0)
         self.assertEqual(sm.pomodoro.current_target_mins(), 30)
+        self.assertEqual(sm.pomodoro.remaining(111.0), 30 * 60 - 11)
+        self.assertTrue(sm.pomodoro.running)
 
         # selection is clamped (no wrap-around)
         for _ in range(6):
             sm.navigate("right", now=112.0)
         self.assertEqual(sm.pomodoro.selected_idx, 3)
 
-        # skipping doesn't count as a completed focus session
+        # skipping doesn't count as a completed focus session, and a running
+        # timer keeps running into the next phase
         sm.pomodoro_action("skip", now=112.0)
         self.assertEqual(sm.pomodoro.phase, "short_break")
         self.assertEqual(sm.pomodoro.completed_focus, 0)
+        self.assertTrue(sm.pomodoro.running)
         sm.pomodoro_action("reset", now=120.0)
         self.assertEqual(sm.pomodoro.remaining(120.0), 5 * 60)
+
+    def test_pomodoro_dock_skip_and_guarded_reset(self):
+        sm = ScreenManager("pomodoro")
+        sm.navigate("click", now=0.0)            # START
+        sm.navigate("right", now=1.0)            # SKIP
+        sm.navigate("click", now=60.0)
+        self.assertEqual(sm.pomodoro.phase, "short_break")
+        self.assertTrue(sm.pomodoro.running)
+        sm.navigate("right", now=61.0)
+        sm.navigate("right", now=61.0)           # RESET
+        self.assertEqual(sm.pomodoro.selected_idx, 3)
+        sm.navigate("click", now=90.0)           # first click only asks
+        self.assertTrue(sm.pomodoro.running)
+        self.assertLess(sm.pomodoro.remaining(90.0), 5 * 60)
+        sm.render(now=90.5)                      # shows the question
+        sm.navigate("click", now=91.0)           # second click resets
+        self.assertFalse(sm.pomodoro.running)
+        self.assertEqual(sm.pomodoro.remaining(91.0), 5 * 60)
+        # a click after the question timed out asks again
+        sm.navigate("left", now=92.0)
+        sm.navigate("left", now=92.0)
+        sm.navigate("left", now=92.0)
+        sm.navigate("click", now=92.0)           # START
+        sm.navigate("right", now=93.0)
+        sm.navigate("right", now=93.0)
+        sm.navigate("right", now=93.0)
+        sm.navigate("click", now=100.0)
+        sm.navigate("click", now=104.0)          # too late: asks again
+        self.assertTrue(sm.pomodoro.running)
+
+    def test_pomodoro_state_round_trip(self):
+        from g13ctl.lcd.pomodoro import PomodoroState, pomodoro_from_dict, pomodoro_to_dict
+        st = PomodoroState()
+        st.start(now=0.0)
+        st.tick(now=300.0)
+        d = pomodoro_to_dict(st, now=300.0, wall=10_000.0)
+        # the daemon was down for 2 minutes: the countdown carried on meanwhile
+        back = pomodoro_from_dict(d, now=5.0, wall=10_120.0)
+        self.assertTrue(back.running)
+        self.assertAlmostEqual(back.remaining_s, 25 * 60 - 420, delta=0.2)
+        # down for longer than what was left: the focus finished, break is next
+        done = pomodoro_from_dict(d, now=5.0, wall=10_000.0 + 3600)
+        self.assertEqual(done.phase, "short_break")
+        self.assertFalse(done.running)
+        self.assertEqual(done.total_completed, 1)
+        # junk is ignored rather than crashing the daemon
+        junk = pomodoro_from_dict({"phase": 3, "total_s": "x", "running": "yes"}, now=0.0, wall=0.0)
+        self.assertEqual(junk.phase, "focus")
+        self.assertFalse(junk.running)
 
     def test_pomodoro_runs_off_screen(self):
         sm = ScreenManager("pomodoro")
