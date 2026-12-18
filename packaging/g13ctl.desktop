@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Logitech G13 Control Studio
+Name=G13 Studio
+GenericName=Logitech G13 Control
 Comment=Configure G-keys, thumbstick, RGB backlight, Pomodoro and LCD on the Logitech G13
 Exec=g13ctl-gui
 Icon=g13ctl
@@ -8,3 +9,4 @@ Terminal=false
 Categories=Settings;HardwareSettings;Utility;
 Keywords=Logitech;G13;Keypad;Macro;LCD;Pomodoro;
 StartupNotify=true
+StartupWMClass=g13ctl

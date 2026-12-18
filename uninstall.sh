@@ -17,6 +17,11 @@ echo "==> Removing launchers and desktop entry..."
 rm -f "${HOME}/.local/bin/g13ctl" "${HOME}/.local/bin/g13ctld" "${HOME}/.local/bin/g13ctl-gui"
 rm -f "${HOME}/.local/share/applications/g13ctl.desktop"
 rm -f "${HOME}/.local/share/icons/hicolor/scalable/apps/g13ctl.svg"
+rm -f "${HOME}/.local/share/icons/hicolor/256x256/apps/g13ctl.png"
+if [[ -f "${HOME}/.config/omarchy/icons/papercraft/g13ctl.svg.tpl" ]]; then
+    rm -f "${HOME}/.config/omarchy/icons/papercraft/g13ctl.svg.tpl"
+    command -v omarchy-theme-set-icons >/dev/null 2>&1 && omarchy-theme-set-icons >/dev/null 2>&1 || true
+fi
 
 if [[ $PURGE -eq 1 ]]; then
     echo "==> Purging ~/.config/g13ctl and system udev rules..."

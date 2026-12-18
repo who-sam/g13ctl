@@ -6,6 +6,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/.local/bin/g13ctld
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
