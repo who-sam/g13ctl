@@ -7,8 +7,10 @@ that per-key bindings stay readable as inline tables (one line per key).
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +20,12 @@ from . import keys as K
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "g13ctl"
 CONFIG_PATH = CONFIG_DIR / "config.toml"
 
-SCREENS = ["stats", "clock", "media", "profile", "pomodoro", "prayers", "screensaver"]
+#: every LCD screen, in the default ▲ / ▼ rotation order (the profile screen
+#: last: it is a status page you visit rarely, not one to pass on the way)
+SCREENS = ["stats", "clock", "media", "pomodoro", "prayers", "screensaver", "profile"]
+#: the default order of earlier versions; a config still holding exactly it was
+#: never chosen by the user, so it moves to the new default
+_OLD_DEFAULT_SCREENS = ["stats", "clock", "media", "profile", "pomodoro", "prayers", "screensaver"]
 PRAYER_CITIES = [
     "Cairo",
     "Alexandria",
@@ -64,6 +71,10 @@ LCD_TARGETS = SCREENS + ["next", "prev", "dismiss"]
 BINDING_TYPES = ["none", "key", "text", "cmd", "macro", "profile", "lcd"]
 MACRO_OPS = ["down", "up", "tap", "sleep", "text"]
 MACRO_REPEAT = ["once", "while_held", "toggle"]
+
+
+def _rotation(screens: list[str]) -> list[str]:
+    return list(SCREENS) if screens == _OLD_DEFAULT_SCREENS else screens
 
 
 class ConfigError(ValueError):
@@ -194,10 +205,13 @@ def validate_binding(b: dict) -> list[str]:
     if t not in BINDING_TYPES:
         return [f"unknown binding type {t!r} (expected one of {', '.join(BINDING_TYPES)})"]
     if t == "key":
-        try:
-            K.parse_combo(str(b.get("keys", "")))
-        except K.KeyNameError as e:
-            errs.append(str(e))
+        if not isinstance(b.get("keys"), str):
+            errs.append("key binding needs a 'keys' string")
+        else:
+            try:
+                K.parse_combo(b["keys"])
+            except K.KeyNameError as e:
+                errs.append(str(e))
     elif t == "text":
         txt = b.get("text")
         if not isinstance(txt, str) or not txt:
@@ -235,7 +249,8 @@ def validate_step(s) -> list[str]:
     if op not in MACRO_OPS:
         return [f"unknown op {op!r}"]
     if op == "sleep":
-        if not isinstance(arg, (int, float)) or arg < 0:
+        if (isinstance(arg, bool) or not isinstance(arg, (int, float))
+                or not math.isfinite(arg) or arg < 0):
             return ["sleep needs a non-negative number of ms"]
     elif op == "text":
         if not isinstance(arg, str):
@@ -255,36 +270,93 @@ def _color(v, where: str) -> tuple[int, int, int]:
     return tuple(v)  # type: ignore[return-value]
 
 
+def _int(v, where: str) -> int:
+    if isinstance(v, bool):
+        raise ConfigError(f"{where} must be a number")
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"{where} must be a number") from None
+
+
+def _float(v, where: str) -> float:
+    if isinstance(v, bool):
+        raise ConfigError(f"{where} must be a number")
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{where} must be a number") from None
+    if not math.isfinite(f):
+        raise ConfigError(f"{where} must be a finite number")
+    return f
+
+
+def _table(v, where: str) -> dict:
+    if not isinstance(v, dict):
+        raise ConfigError(f"{where} must be a table")
+    return v
+
+
+def _str_list(v, where: str) -> list[str]:
+    if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
+        raise ConfigError(f"{where} must be a list of strings")
+    return list(v)
+
+
+def _str(v, where: str) -> str:
+    if not isinstance(v, str):
+        raise ConfigError(f"{where} must be a string")
+    return v
+
+
 def _stick(d: dict, where: str) -> StickConfig:
     if not isinstance(d, dict):
         raise ConfigError(f"{where}: stick must be a table")
+    dflt = StickConfig()
     s = StickConfig(
-        mode=d.get("mode", "mouse"),
-        deadzone=int(d.get("deadzone", 20)),
-        speed=float(d.get("speed", 1.0)),
-        accel=float(d.get("accel", 1.6)),
+        mode=d.get("mode", dflt.mode),
+        deadzone=_int(d.get("deadzone", dflt.deadzone), f"{where}.stick.deadzone"),
+        speed=_float(d.get("speed", dflt.speed), f"{where}.stick.speed"),
+        accel=_float(d.get("accel", dflt.accel), f"{where}.stick.accel"),
         keys=d.get("keys"),
     )
     if s.mode not in STICK_MODES:
         raise ConfigError(f"{where}: stick mode must be one of {', '.join(STICK_MODES)}")
     if not 0 <= s.deadzone <= 90:
         raise ConfigError(f"{where}: deadzone must be 0-90")
+    if s.speed <= 0:
+        raise ConfigError(f"{where}: stick speed must be > 0")
+    if s.accel <= 0:
+        raise ConfigError(f"{where}: stick accel must be > 0")
     if s.keys is not None:
         if not isinstance(s.keys, list) or len(s.keys) != 4:
             raise ConfigError(f"{where}: stick keys must be [up, left, down, right]")
         for k in s.keys:
+            if not isinstance(k, str):
+                raise ConfigError(f"{where}: stick keys must be strings")
             try:
                 K.parse_combo(k)
             except K.KeyNameError as e:
                 raise ConfigError(f"{where}: {e}") from None
+        s.keys = list(s.keys)
     return s
 
 
 def from_dict(data: dict) -> Config:
     """Build a Config from parsed TOML. Raises ConfigError on structural problems;
     individual broken key bindings are dropped and reported in ``warnings``."""
-    g = data.get("general", {})
-    n = data.get("notifications", {})
+    try:
+        return _from_dict(data)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError) as e:  # anything we failed to type-check
+        raise ConfigError(f"invalid config: {e}") from None
+
+
+def _from_dict(data: dict) -> Config:
+    data = _table(data, "config")
+    g = _table(data.get("general", {}), "[general]")
+    n = _table(data.get("notifications", {}), "[notifications]")
     profiles = data.get("profiles", {})
     if "lcd_invert" in g:
         lcd_invert = bool(g["lcd_invert"])
@@ -292,19 +364,19 @@ def from_dict(data: dict) -> Config:
         dp = profiles.get(g.get("default_profile", "default"), {}) if isinstance(profiles, dict) else {}
         lcd_invert = bool(dp.get("lcd_invert", False)) if isinstance(dp, dict) else False
     cfg = Config(
-        default_profile=g.get("default_profile", "default"),
-        lcd_screen=g.get("lcd_screen", "stats"),
-        screens=list(g.get("screens", SCREENS)),
+        default_profile=_str(g.get("default_profile", "default"), "general.default_profile"),
+        lcd_screen=_str(g.get("lcd_screen", "stats"), "general.lcd_screen"),
+        screens=_rotation(_str_list(g.get("screens", SCREENS), "general.screens")),
         lcd_invert=lcd_invert,
-        screensaver_effect=g.get("screensaver_effect", "auto"),
+        screensaver_effect=_str(g.get("screensaver_effect", "auto"), "general.screensaver_effect"),
         prayer_city=str(g.get("prayer_city", "Cairo")),
         clock_12h=bool(g.get("clock_12h", True)),
-        record_source=g.get("record_source", "g13"),
-        m_slots=list(g.get("m_slots", [])),
+        record_source=_str(g.get("record_source", "g13"), "general.record_source"),
+        m_slots=_str_list(g.get("m_slots", []), "general.m_slots"),
         notifications=NotificationConfig(
             enabled=bool(n.get("enabled", True)),
-            timeout=int(n.get("timeout", 6)),
-            ignore_apps=list(n.get("ignore_apps", [])),
+            timeout=max(0, _int(n.get("timeout", 6), "notifications.timeout")),
+            ignore_apps=_str_list(n.get("ignore_apps", []), "notifications.ignore_apps"),
         ),
     )
     if cfg.lcd_screen not in SCREENS:
@@ -322,21 +394,23 @@ def from_dict(data: dict) -> Config:
         raise ConfigError("at least one [profiles.<name>] table is required")
     for name, p in profiles.items():
         where = f"profiles.{name}"
+        if not isinstance(name, str) or not name:
+            raise ConfigError(f"{where}: profile names must be non-empty strings")
         if not isinstance(p, dict):
             raise ConfigError(f"{where} must be a table")
         prof = Profile(
             name=name,
             color=_color(p.get("color", [90, 255, 110]), where),
-            brightness=max(0, min(100, int(p.get("brightness", 100)))),
+            brightness=max(0, min(100, _int(p.get("brightness", 100), f"{where}.brightness"))),
             stick=_stick(p.get("stick", {}), where),
-            match=list(p.get("match", [])),
+            match=_str_list(p.get("match", []), f"{where}.match"),
         )
         for pat in prof.match:
             try:
-                re.compile(pat)
+                re.compile(pat[6:] if pat.startswith("title:") else pat)
             except re.error as e:
                 raise ConfigError(f"{where}.match: bad regex {pat!r}: {e}") from None
-        for key, b in p.get("keys", {}).items():
+        for key, b in _table(p.get("keys", {}), f"{where}.keys").items():
             if key not in K.BINDABLE:
                 cfg.warnings.append(f"{where}.keys.{key}: not a bindable key (ignored)")
                 continue
@@ -363,8 +437,14 @@ def from_dict(data: dict) -> Config:
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def _tstr(v: str) -> str:
+    """TOML basic string. json.dumps is close, but must not emit surrogate-pair
+    escapes (\\ud83d...: invalid TOML) nor leave DEL unescaped."""
+    return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _key(k: str) -> str:
-    return k if _BARE_KEY.match(k) else json.dumps(k)
+    return k if _BARE_KEY.match(k) else _tstr(k)
 
 
 def _val(v) -> str:
@@ -375,7 +455,7 @@ def _val(v) -> str:
     if isinstance(v, float):
         return repr(v)
     if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False)
+        return _tstr(v)
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_val(x) for x in v) + "]"
     if isinstance(v, dict):
@@ -439,16 +519,36 @@ def load(path: Path = CONFIG_PATH) -> Config:
         cfg = default_config()
         save(cfg, path)
         return cfg
-    return loads(path.read_text())
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path}: not valid UTF-8 ({e})") from None
+    return loads(text)
 
 
 def save(cfg: Config, path: Path = CONFIG_PATH) -> None:
-    text = dumps(cfg)
+    try:
+        text = dumps(cfg)
+    except TypeError as e:  # e.g. None / objects smuggled into a binding dict
+        raise ConfigError(f"cannot save config: {e}") from None
     loads(text)  # never write something we can't read back
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".toml.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    # unique temp name: the daemon, CLI and GUI may all save concurrently
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        except OSError:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------

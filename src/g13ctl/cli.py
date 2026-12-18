@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import config, device, ipc
@@ -20,10 +21,78 @@ def _req(cmd: str, **kwargs) -> dict:
         print(f"error: {e}", file=sys.stderr)
         print("hint: start the daemon with 'systemctl --user start g13ctld' or 'g13ctld'", file=sys.stderr)
         raise SystemExit(1) from None
+    except (OSError, ValueError) as e:  # permission denied, timeout, garbled reply ...
+        print(f"error: cannot talk to g13ctld: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
     if not res.get("ok"):
         print(f"error: {res.get('error', 'unknown error')}", file=sys.stderr)
         raise SystemExit(1)
     return res
+
+
+def _daemon_running() -> bool:
+    try:
+        ipc.Client(timeout=1.0).close()
+    except ipc.DaemonNotRunning:
+        return False
+    except OSError:
+        pass  # something answers (or blocks) on the socket: let the real request report it
+    return True
+
+
+def _config_or_none() -> config.Config | None:
+    """The saved config, or None if it is missing / broken (never creates the file)."""
+    try:
+        return config.loads(config.CONFIG_PATH.read_text())
+    except (OSError, config.ConfigError):
+        return None
+
+
+def _show_direct(c: Canvas) -> None:
+    """Daemon not running: write the frame straight to the G13 LCD over hidraw."""
+    from .lcd.device import LCD
+
+    p = device.find_g13()
+    if not p or not p.hidraw:
+        print("error: g13ctld is not running and no G13 LCD was found", file=sys.stderr)
+        raise SystemExit(1)
+    cfg = _config_or_none()
+    if cfg is not None and cfg.lcd_invert:
+        c.invert(0, 0, WIDTH, HEIGHT)
+    try:
+        lcd = LCD(p.hidraw)
+        try:
+            lcd.show(c, force=True)
+        finally:
+            lcd.close()
+    except OSError as e:
+        print(f"error: cannot write to the G13 LCD ({p.hidraw}): {e}", file=sys.stderr)
+        print("hint: run 'g13ctl doctor' to check the udev rule / permissions", file=sys.stderr)
+        raise SystemExit(1) from None
+    print(f"g13ctld is not running; drew the frame directly on the G13 LCD ({p.hidraw})", file=sys.stderr)
+
+
+def _save_offline(apply) -> config.Config:
+    """Daemon not running: apply ``apply(cfg)`` to config.toml and save it."""
+    try:
+        cfg = config.load(config.CONFIG_PATH)
+        apply(cfg)
+        config.save(cfg, config.CONFIG_PATH)
+    except (OSError, config.ConfigError) as e:
+        print(f"error: cannot update {config.CONFIG_PATH}: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+    return cfg
+
+
+def _offline_or_fail(save: bool) -> bool:
+    """True when the daemon is down and ``--save`` lets the command work on config.toml alone.
+    Without ``--save`` there is nothing to apply, so report the usual daemon error."""
+    if _daemon_running():
+        return False
+    if save:
+        return True
+    _req("status")  # prints the "daemon not running" error and exits
+    return False
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -84,16 +153,20 @@ def cmd_screen(args: argparse.Namespace) -> int:
 
 
 def cmd_color(args: argparse.Namespace) -> int:
-    if len(args.rgb) == 1 and args.rgb[0].lstrip("#"):
-        hx = args.rgb[0].lstrip("#")
-        if len(hx) != 6:
-            print("error: hex color must be RRGGBB or provide 3 integers R G B", file=sys.stderr)
-            return 1
-        rgb = [int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)]
-    elif len(args.rgb) == 3:
-        rgb = [int(x) for x in args.rgb]
-    else:
-        print("error: provide R G B (0-255) or #RRGGBB", file=sys.stderr)
+    try:
+        if len(args.rgb) == 1 and args.rgb[0].lstrip("#"):
+            hx = args.rgb[0].lstrip("#")
+            if len(hx) != 6:
+                raise ValueError
+            rgb = [int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)]
+        elif len(args.rgb) == 3:
+            rgb = [int(x) for x in args.rgb]
+            if not all(0 <= v <= 255 for v in rgb):
+                raise ValueError
+        else:
+            raise ValueError
+    except ValueError:
+        print("error: provide R G B (each 0-255) or #RRGGBB", file=sys.stderr)
         return 1
     res = _req("set_color", color=rgb, save=args.save)
     r, g, b = res["color"]
@@ -109,6 +182,9 @@ def cmd_backlight(args: argparse.Namespace) -> int:
 
 
 def cmd_brightness(args: argparse.Namespace) -> int:
+    if not 0 <= args.percent <= 100:
+        print("error: brightness must be 0..100", file=sys.stderr)
+        return 1
     res = _req("set_brightness", brightness=args.percent, save=args.save)
     print(f"{res['brightness']}%")
     return 0
@@ -116,12 +192,23 @@ def cmd_brightness(args: argparse.Namespace) -> int:
 
 def cmd_clock(args: argparse.Namespace) -> int:
     val: str | bool = "toggle" if args.format == "toggle" else (args.format == "12h")
+    if _offline_or_fail(args.save):
+        def apply(cfg: config.Config) -> None:
+            cfg.clock_12h = (not cfg.clock_12h) if val == "toggle" else bool(val)
+
+        cfg = _save_offline(apply)
+        print(("12h" if cfg.clock_12h else "24h") + " (saved; daemon not running)")
+        return 0
     res = _req("set_clock_12h", clock_12h=val, save=args.save)
     print("12h" if res["clock_12h"] else "24h")
     return 0
 
 
 def cmd_screensaver(args: argparse.Namespace) -> int:
+    if _offline_or_fail(args.save):
+        _save_offline(lambda cfg: setattr(cfg, "screensaver_effect", args.effect))
+        print(f"screensaver ({args.effect}) (saved; daemon not running)")
+        return 0
     res = _req("set_screensaver_effect", effect=args.effect, activate=True, save=args.save)
     print(f"screensaver ({res['effect']})")
     return 0
@@ -131,7 +218,8 @@ def cmd_pomodoro(args: argparse.Namespace) -> int:
     act = args.action
     if act.endswith("m") and act[:-1].isdigit():
         act = f"set:{act[:-1]}"
-    res = _req("pomodoro", action=act, activate=True)
+    # 'status' only reports; it must not yank the LCD over to the Pomodoro screen
+    res = _req("pomodoro", action=act, activate=act != "status")
     rem = int(res.get("remaining_s", 0))
     state = "RUNNING" if res.get("running") else "PAUSED"
     print(f"{res.get('label', 'POMODORO')}: {rem // 60:02d}:{rem % 60:02d} [{state}]")
@@ -141,28 +229,27 @@ def cmd_pomodoro(args: argparse.Namespace) -> int:
 def cmd_prayers(args: argparse.Namespace) -> int:
     from .lcd.prayers import PRAYER_META, PrayerState, fmt_prayer_time
 
-    cfg = config.load()
+    cfg = _config_or_none() or config.default_config()
     city = args.city or cfg.prayer_city
-    try:
-        res = ipc.request(
-            "prayers",
-            action="status",
-            city=city,
-            activate=True,
-            save=args.save,
-        )
+    if _daemon_running():
+        req: dict = {"action": "status", "activate": True, "save": args.save}
+        if args.city:  # otherwise keep the daemon's current city (it may differ from config.toml)
+            req["city"] = args.city
+        res = _req("prayers", **req)
         city = str(res.get("city", city))
-    except ipc.DaemonNotRunning:
-        if args.save and args.city:
-            cfg.prayer_city = city
-            config.save(cfg)
+        try:
+            cfg.clock_12h = bool(_req("status").get("clock_12h", cfg.clock_12h))
+        except SystemExit:
+            pass
+    elif args.save and args.city:
+        _save_offline(lambda c: setattr(c, "prayer_city", args.city))
 
     st = PrayerState(city=city)
     snap = st.schedule_snapshot(clock_12h=cfg.clock_12h)
     rem = int(snap["remaining_s"])
     rh, rm, rs = rem // 3600, (rem % 3600) // 60, rem % 60
     print(f"City:   {snap['city']} (method: {snap['method']})")
-    print(f"Next:   {snap['next_name']} ({snap['next_ar']}) at {snap['next_time_12h']} (-{rh:02d}:{rm:02d}:{rs:02d})")
+    print(f"Next:   {snap['next_name']} ({snap['next_ar']}) at {snap['next_time_12h'] if cfg.clock_12h else snap['next_time_24h']} (-{rh:02d}:{rm:02d}:{rs:02d})")
     print("-" * 38)
     for pid, _code, en, ar, _oblig in PRAYER_META:
         mark = "*" if pid == snap["next_id"] else " "
@@ -188,13 +275,30 @@ def cmd_media(args: argparse.Namespace) -> int:
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
+    progress = None if args.progress is None else max(0, min(100, args.progress))
+    if not _daemon_running():
+        # documented to work without the daemon: render the card here and draw it directly
+        from .lcd.screens import ScreenManager
+        from .notifications import Notification
+
+        cfg = _config_or_none()
+        sm = ScreenManager(
+            notif_timeout=float(cfg.notifications.timeout) if cfg else 6.0,
+            clock_12h=cfg.clock_12h if cfg else True,
+            prayer_city=cfg.prayer_city if cfg else "Cairo",
+        )
+        sm.push_notification(
+            Notification(app=args.app, summary=args.summary, body=args.body, urgency=args.urgency, progress=progress)
+        )
+        _show_direct(sm.render(now=time.monotonic()))
+        return 0
     res = _req(
         "notify",
         app=args.app,
         summary=args.summary,
         body=args.body,
         urgency=args.urgency,
-        progress=args.progress,
+        progress=progress,
     )
     print(f"notification sent (queued: {res.get('queued', 1)})")
     return 0
@@ -220,6 +324,19 @@ def _test_pattern() -> Canvas:
 
 def cmd_lcd(args: argparse.Namespace) -> int:
     sub = args.lcd_cmd
+    if sub in ("text", "test", "image") and not _daemon_running():
+        if sub == "text":
+            from .lcd.screens import ScreenManager
+
+            sm = ScreenManager(prayer_city="Cairo")
+            sm.show_toast(args.title, args.line or "", seconds=max(1.0, args.seconds))
+            c = sm.render()
+        elif sub == "test":
+            c = _test_pattern()
+        else:
+            c = _load_image(Path(args.path), threshold=args.threshold, invert=args.invert)
+        _show_direct(c)
+        return 0
     if sub == "text":
         _req("lcd_toast", title=args.title, line=args.line or "", seconds=args.seconds)
         return 0
@@ -238,6 +355,13 @@ def cmd_lcd(args: argparse.Namespace) -> int:
         return 0
     if sub == "invert":
         val = "toggle" if args.state == "toggle" else (args.state == "on")
+        if _offline_or_fail(args.save):
+            def apply(cfg: config.Config) -> None:
+                cfg.lcd_invert = (not cfg.lcd_invert) if val == "toggle" else bool(val)
+
+            cfg = _save_offline(apply)
+            print(("inverted" if cfg.lcd_invert else "normal") + " (saved; daemon not running)")
+            return 0
         res = _req("set_lcd_invert", invert=val, save=args.save)
         print("inverted" if res["lcd_invert"] else "normal")
         return 0
@@ -245,15 +369,21 @@ def cmd_lcd(args: argparse.Namespace) -> int:
 
 
 def _load_image(path: Path, threshold: int = 128, invert: bool = False) -> Canvas:
+    """Load an image as a 160x43 frame. Bright pixels light up LCD pixels (``--invert``
+    flips that), the same for PBM/PGM read here and for PNG/JPEG read through Pillow."""
     c = Canvas()
-    raw = path.read_bytes()
-    # Support Netpbm P1/P4 (PBM) or P5 (PGM) directly without Pillow
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        print(f"error: cannot read {path}: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+    # Netpbm P4 (PBM) / P5 (PGM) directly, without Pillow
     if raw[:2] in (b"P4", b"P5"):
         magic = raw[:2]
         idx = 2
         tokens: list[bytes] = []
         need = 2 if magic == b"P4" else 3
-        while len(tokens) < need:
+        while len(tokens) < need and idx < len(raw):
             while idx < len(raw) and raw[idx:idx + 1] in (b" ", b"\t", b"\r", b"\n"):
                 idx += 1
             if idx < len(raw) and raw[idx:idx + 1] == b"#":
@@ -263,17 +393,34 @@ def _load_image(path: Path, threshold: int = 128, invert: bool = False) -> Canva
             start = idx
             while idx < len(raw) and raw[idx:idx + 1] not in (b" ", b"\t", b"\r", b"\n"):
                 idx += 1
-            tokens.append(raw[start:idx])
+            if idx > start:
+                tokens.append(raw[start:idx])
         idx += 1  # single whitespace byte before raster
-        w, h = int(tokens[0]), int(tokens[1])
+        try:
+            w, h = int(tokens[0]), int(tokens[1])
+            maxval = int(tokens[2]) if magic == b"P5" else 1
+            if w <= 0 or h <= 0 or not 0 < maxval < 65536:
+                raise ValueError
+        except (IndexError, ValueError):
+            print(f"error: {path} is not a valid PBM/PGM file", file=sys.stderr)
+            raise SystemExit(1) from None
         body = raw[idx:]
+        row_bytes = (w + 7) // 8 if magic == b"P4" else w * (2 if maxval > 255 else 1)
+        if len(body) < row_bytes * h:
+            print(f"error: {path} is truncated", file=sys.stderr)
+            raise SystemExit(1)
         for y in range(min(HEIGHT, h)):
             for x in range(min(WIDTH, w)):
                 if magic == b"P4":
-                    row_bytes = (w + 7) // 8
-                    bit = (body[y * row_bytes + (x >> 3)] >> (7 - (x & 7))) & 1
+                    # PBM: 1 = black -> dark -> unlit (as Pillow would decode it)
+                    bit = 1 - ((body[y * row_bytes + (x >> 3)] >> (7 - (x & 7))) & 1)
                 else:
-                    bit = 1 if body[y * w + x] >= threshold else 0
+                    if maxval > 255:
+                        o = y * row_bytes + 2 * x
+                        val = (body[o] << 8) | body[o + 1]
+                    else:
+                        val = body[y * row_bytes + x]
+                    bit = 1 if val * 255 // maxval >= threshold else 0
                 if invert:
                     bit ^= 1
                 c.set(x, y, bit)
@@ -284,7 +431,11 @@ def _load_image(path: Path, threshold: int = 128, invert: bool = False) -> Canva
     except ImportError:
         print("error: python-pillow is required for PNG/JPEG images (or pass a .pbm/.pgm file)", file=sys.stderr)
         raise SystemExit(1) from None
-    im = Image.open(path).convert("L").resize((WIDTH, HEIGHT))
+    try:
+        im = Image.open(path).convert("L").resize((WIDTH, HEIGHT))
+    except OSError as e:
+        print(f"error: cannot load image {path}: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
     px = im.load()
     for y in range(HEIGHT):
         for x in range(WIDTH):
@@ -313,6 +464,9 @@ def cmd_monitor(_args: argparse.Namespace) -> int:
     except ipc.DaemonNotRunning as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    except (OSError, ValueError) as e:
+        print(f"error: lost connection to g13ctld: {e}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 0
     return 0
@@ -329,18 +483,29 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         print(f"[{sym}] {label}" + (f" — {detail}" if detail else ""))
 
     p = device.find_g13()
-    check("G13 USB device", p is not None, p.hid_sysfs if p else "not plugged in", required=False)
+    if p is None and device.present():
+        check("G13 USB device", False, "plugged in, but its keys evdev / hidraw nodes are missing (driver not bound?)")
+    else:
+        check("G13 USB device", p is not None, p.hid_sysfs if p else "not plugged in", required=False)
     if p:
-        for label, node, mode in (
-            ("Keys evdev readable", p.keys_event, os.R_OK),
-            ("Stick evdev readable", p.stick_event, os.R_OK),
-            ("LCD hidraw writable", p.hidraw, os.W_OK),
-        ):
-            check(label, bool(node and os.access(node, mode)), node or "missing")
+        nodes = [("Keys evdev readable", p.keys_event, os.R_OK, True)]
+        # the stick may be folded into the keys node, so a missing stick node is only a warning
+        nodes.append(("Stick evdev readable", p.stick_event, os.R_OK, p.stick_event is not None))
+        for ev in getattr(p, "events", []):
+            if ev not in (p.keys_event, p.stick_event):
+                nodes.append((f"Extra G13 evdev readable ({os.path.basename(ev)})", ev, os.R_OK, True))
+        nodes.append(("LCD hidraw writable", p.hidraw, os.W_OK, True))
+        for label, node, mode, required in nodes:
+            check(label, bool(node and os.access(node, mode)), node or "missing", required=required)
         bl = p.leds.get("kbd_backlight")
-        led_sys = bool(bl and os.access(os.path.join(bl, "multi_intensity"), os.W_OK))
+        led_sys = bool(
+            bl
+            and os.access(os.path.join(bl, "multi_intensity"), os.W_OK)
+            and os.access(os.path.join(bl, "brightness"), os.W_OK)
+        )
         led_hid = bool(p.hidraw and os.access(p.hidraw, os.R_OK | os.W_OK))
-        check("LEDs controllable", led_sys or led_hid, "via hidraw + sysfs" if led_sys else ("via hidraw" if led_hid else "missing"))
+        how = " + ".join(x for x, ok in (("hidraw", led_hid), ("sysfs", led_sys)) if ok)
+        check("LEDs controllable", led_sys or led_hid, f"via {how}" if how else "missing")
 
     check("/dev/uinput writable", os.access("/dev/uinput", os.W_OK), "/dev/uinput")
     check("udev rule installed", Path("/etc/udev/rules.d/70-g13ctl.rules").exists(), "/etc/udev/rules.d/70-g13ctl.rules")
@@ -352,17 +517,16 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         has_evdev = False
     check("python-evdev installed", has_evdev)
 
-    try:
-        import gi
-        gi.require_version("Gtk", "4.0")
-        gi.require_version("Adw", "1")
-        gi.require_version("Pango", "1.0")
-        gi.require_version("PangoCairo", "1.0")
-        from gi.repository import Adw, Gtk, Pango, PangoCairo  # noqa: F401
-        has_gui = True
-    except Exception:
-        has_gui = False
-    check("GTK4 / libadwaita / PangoCairo", has_gui, "GUI & Arabic RTL shaping", required=False)
+    from .lcd.canvas import pango_available
+
+    check("PangoCairo (Arabic / RTL text on the LCD)", pango_available(), "python-gobject + python-cairo", required=False)
+
+    import importlib.util
+
+    has_gui = importlib.util.find_spec("PySide6") is not None
+    check("PySide6 (g13ctl-gui)", has_gui, "GUI only", required=False)
+
+    check("g13ctld running", _daemon_running(), str(ipc.socket_path()), required=False)
 
     svc = Path.home() / ".config" / "systemd" / "user" / "g13ctld.service"
     check("systemd user service installed", svc.exists(), str(svc), required=False)
@@ -497,7 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

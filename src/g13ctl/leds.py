@@ -29,7 +29,8 @@ class LEDs:
         self.brightness: int = 100  # 0..100 %
         self.color: tuple[int, int, int] = (90, 255, 110)
         self.m_mask: int = 0
-        self._warned = False
+        self._warned = False        # RGB backlight unreachable
+        self._sysfs_warned = False  # first sysfs write failure (debug)
 
     def _feature_report(self, data: bytes) -> bool:
         if not self.hidraw_path:
@@ -54,10 +55,22 @@ class LEDs:
                 f.write(value)
             return True
         except OSError as e:
-            if not self._warned:
+            if not self._sysfs_warned:
                 log.debug("sysfs LED write %s/%s failed: %s", led, attr, e)
-                self._warned = True
+                self._sysfs_warned = True
             return False
+
+    def _max_brightness(self, led: str, default: int = 255) -> int:
+        d = self.leds.get(led)
+        if d:
+            try:
+                with open(os.path.join(d, "max_brightness")) as f:
+                    v = int(f.read().strip())
+                if v > 0:
+                    return v
+            except (OSError, ValueError):
+                pass
+        return default
 
     def _apply_rgb(self) -> None:
         if not self.leds and not self.hidraw_path:
@@ -69,7 +82,8 @@ class LEDs:
         ok_hid = self._feature_report(bytes([0x07, r, g, b, 0x00]))
         ok_sys = self._write_sysfs("kbd_backlight", "multi_intensity", f"{self.color[0]} {self.color[1]} {self.color[2]}")
         if ok_sys:
-            raw_br = max(0, min(255, round(255 * scale)))
+            mx = self._max_brightness("kbd_backlight")
+            raw_br = max(0, min(mx, round(mx * scale)))
             self._write_sysfs("kbd_backlight", "brightness", str(raw_br))
         elif not ok_hid and not self._warned:
             log.warning("cannot control G13 RGB backlight via hidraw or sysfs")
@@ -94,9 +108,11 @@ class LEDs:
     def _apply_m_mask(self) -> None:
         self._feature_report(bytes([0x05, self.m_mask & 0x0F, 0x00, 0x00, 0x00]))
         for i in range(3):
-            bit = "1" if (self.m_mask & (1 << i)) else "0"
-            self._write_sysfs(f"macro_preset_{i + 1}", "brightness", bit)
-        self._write_sysfs("macro_record", "brightness", "1" if (self.m_mask & 0x08) else "0")
+            led = f"macro_preset_{i + 1}"
+            on = str(self._max_brightness(led, 1)) if (self.m_mask & (1 << i)) else "0"
+            self._write_sysfs(led, "brightness", on)
+        mr_on = str(self._max_brightness("macro_record", 1)) if (self.m_mask & 0x08) else "0"
+        self._write_sysfs("macro_record", "brightness", mr_on)
 
     def set_m(self, slot: int | None) -> None:
         """Light M1..M3 for slot 0..2 (None = all off), preserving MR bit."""

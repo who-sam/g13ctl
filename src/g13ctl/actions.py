@@ -34,6 +34,9 @@ class Action:
     async def release(self, host: Host) -> None:
         pass
 
+    def stop(self) -> None:
+        """Cancel any background work (macro loop, typing). No-op by default."""
+
     def describe(self) -> str:
         return describe(self.spec)
 
@@ -47,7 +50,7 @@ class KeyAction(Action):
 
     def __init__(self, spec: dict):
         super().__init__(spec)
-        self.codes = K.parse_combo(spec["keys"])
+        self.codes = K.parse_combo(str(spec["keys"]))
 
     async def press(self, host: Host) -> None:
         for i, c in enumerate(self.codes):
@@ -61,25 +64,33 @@ class KeyAction(Action):
 
 
 async def type_text(out: Output, text: str) -> None:
+    """Type ``text`` (US layout). If cancelled mid-character the key (and shift)
+    being held are released, so a cancelled macro never leaves a key stuck."""
     shift = K.OUT_NAME_TO_CODE["leftshift"]
-    for ch in text:
-        m = K.char_to_key(ch)
-        if m is None:
-            continue
-        code, need_shift = m
-        if need_shift:
-            out.press(shift)
-        out.press(code)
-        await asyncio.sleep(TAP_DELAY)
-        out.release(code)
-        if need_shift:
-            out.release(shift)
-        await asyncio.sleep(TAP_DELAY)
+    held: list[int] = []
+    try:
+        for ch in text:
+            m = K.char_to_key(ch)
+            if m is None:
+                continue
+            code, need_shift = m
+            if need_shift:
+                out.press(shift)
+                held.append(shift)
+            out.press(code)
+            held.append(code)
+            await asyncio.sleep(TAP_DELAY)
+            while held:
+                out.release(held.pop())
+            await asyncio.sleep(TAP_DELAY)
+    finally:
+        while held:
+            out.release(held.pop())
 
 
 class TextAction(Action):
     async def press(self, host: Host) -> None:
-        await type_text(host.out, self.spec["text"])
+        await type_text(host.out, str(self.spec["text"]))
 
 
 class CmdAction(Action):

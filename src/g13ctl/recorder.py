@@ -93,12 +93,15 @@ class Recorder:
                 return True
             return False
         if self.state == self.TARGET:
-            if value == 1:
-                if name == "MR":
-                    self.cancel()
-                elif name in K.G_KEYS:
-                    self.start_recording(name)
-            return True  # swallow everything while choosing
+            if value != 1:
+                # never swallow releases: a key held down before MR was pressed must
+                # still release its output, or it stays stuck down
+                return False
+            if name == "MR":
+                self.cancel()
+            elif name in K.G_KEYS:
+                self.start_recording(name)
+            return True  # swallow every press while choosing
         # RECORDING
         if name == "MR":
             if value == 1:
@@ -110,6 +113,8 @@ class Recorder:
 
     # -- state machine ------------------------------------------------------
     def begin(self) -> None:
+        if self.state != self.IDLE:
+            return  # already choosing / recording (e.g. IPC "record start" twice)
         self.state = self.TARGET
         self.set_led(True)
         self.set_overlay(("Record macro", "press a G-key to record to (MR cancels)"))
@@ -170,8 +175,12 @@ class Recorder:
                 d = evdev.InputDevice(path)
             except OSError:
                 continue
-            caps = d.capabilities().get(1, [])
-            if any(o in d.name for o in own) or 30 not in caps:  # 30 = KEY_A
+            try:
+                caps = d.capabilities().get(1, [])
+                skip = any(o in d.name for o in own) or 30 not in caps  # 30 = KEY_A
+            except OSError:
+                skip = True
+            if skip:
                 d.close()
                 continue
             self._devices.append(d)
@@ -180,7 +189,9 @@ class Recorder:
                 try:
                     async for ev in dev.async_read_loop():
                         if ev.type == 1 and self.state == self.RECORDING:
-                            self.events.append((ev.timestamp(), ev.code, ev.value))
+                            # same clock as on_output(): evdev timestamps are
+                            # CLOCK_REALTIME, mixing them produced bogus 5 s sleeps
+                            self.events.append((time.monotonic(), ev.code, ev.value))
                 except OSError:
                     pass
             self._tasks.append(asyncio.get_running_loop().create_task(read()))

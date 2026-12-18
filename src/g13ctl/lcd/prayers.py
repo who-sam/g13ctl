@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from .canvas import HEIGHT, WIDTH, Canvas, font
+from .canvas import HEIGHT, WIDTH, Canvas, font, pango_available
 
 ICON_CRESCENT = [
     "..111..",
@@ -129,24 +129,19 @@ def local_tz_offset_hours(dt: datetime.datetime | None = None) -> float:
     return (off.total_seconds() / 3600.0) if off is not None else 0.0
 
 
-def compute_prayer_hours(
-    date: datetime.date,
-    lat: float,
-    lon: float,
-    tz_hours: float,
-    method_id: str = "egypt",
-) -> dict[str, float]:
-    """Return prayer times for ``date`` as fractional hours [0..24)."""
-    m = METHODS.get(method_id, METHODS["egypt"])
+def _julian_day(date: datetime.date) -> float:
     yr, mo, dy = date.year, date.month, date.day
     if mo <= 2:
         yr -= 1
         mo += 12
     a = math.floor(yr / 100)
     b = 2 - a + math.floor(a / 4)
-    jd = math.floor(365.25 * (yr + 4716)) + math.floor(30.6001 * (mo + 1)) + dy + b - 1524.5
-    n = jd - 2451545.0
+    return math.floor(365.25 * (yr + 4716)) + math.floor(30.6001 * (mo + 1)) + dy + b - 1524.5
 
+
+def _sun_position(jd: float) -> tuple[float, float]:
+    """Return (declination in radians, equation of time in hours) for Julian day ``jd``."""
+    n = jd - 2451545.0
     g = math.radians((357.529 + 0.98560028 * n) % 360.0)
     q = (280.459 + 0.98564736 * n) % 360.0
     lam = math.radians((q + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g)) % 360.0)
@@ -158,36 +153,85 @@ def compute_prayer_hours(
         eqt -= 24
     elif eqt < -12:
         eqt += 24
+    return decl, eqt
 
-    dhuhr = 12.0 + tz_hours - (lon / 15.0) - eqt
+
+def compute_prayer_hours(
+    date: datetime.date,
+    lat: float,
+    lon: float,
+    tz_hours: float,
+    method_id: str = "egypt",
+) -> dict[str, float]:
+    """Return prayer times for ``date`` as fractional local hours.
+
+    Follows the praytimes.org algorithm: the sun's position is evaluated at the
+    approximate time of each prayer (local mean time), and at high latitudes
+    (e.g. London in summer, where the sun never gets 17-18 degrees below the
+    horizon) Fajr / Isha use the angle-based rule instead of collapsing onto
+    solar midnight.
+    """
+    m = METHODS.get(method_id, METHODS["egypt"])
+    jd0 = _julian_day(date) - lon / 360.0  # 0h local mean time
     lat_r = math.radians(lat)
 
-    def hour_angle(angle_deg: float) -> float:
-        alt_r = math.radians(-angle_deg)
-        num = math.sin(alt_r) - math.sin(lat_r) * math.sin(decl)
-        den = math.cos(lat_r) * math.cos(decl)
-        cos_h = max(-1.0, min(1.0, num / den))
-        return math.degrees(math.acos(cos_h)) / 15.0
+    def noon_at(t_hours: float) -> float:
+        _decl, eqt = _sun_position(jd0 + t_hours / 24.0)
+        return 12.0 - eqt
 
-    def asr_ha(factor: int) -> float:
-        alt_r = math.atan(1.0 / (factor + math.tan(abs(lat_r - decl))))
-        num = math.sin(alt_r) - math.sin(lat_r) * math.sin(decl)
+    def sun_angle_time(angle_deg: float, t_hours: float, before_noon: bool) -> float:
+        """Local mean time when the sun is ``angle_deg`` below the horizon (nan if never)."""
+        decl, _eqt = _sun_position(jd0 + t_hours / 24.0)
+        num = math.sin(math.radians(-angle_deg)) - math.sin(lat_r) * math.sin(decl)
         den = math.cos(lat_r) * math.cos(decl)
-        cos_h = max(-1.0, min(1.0, num / den))
-        return math.degrees(math.acos(cos_h)) / 15.0
+        cos_h = num / den
+        if cos_h < -1.0 or cos_h > 1.0:
+            return math.nan
+        ha = math.degrees(math.acos(cos_h)) / 15.0
+        noon = noon_at(t_hours)
+        return noon - ha if before_noon else noon + ha
 
-    fajr = dhuhr - hour_angle(m.fajr_angle)
-    sunrise = dhuhr - hour_angle(0.833)
-    asr = dhuhr + asr_ha(m.asr_factor)
-    maghrib = dhuhr + hour_angle(0.833)
-    isha = (maghrib + m.isha_mins / 60.0) if m.isha_mins > 0 else (dhuhr + hour_angle(m.isha_angle))
+    def asr_time(factor: int, t_hours: float) -> float:
+        decl, _eqt = _sun_position(jd0 + t_hours / 24.0)
+        alt = math.degrees(math.atan(1.0 / (factor + math.tan(abs(lat_r - decl)))))
+        return sun_angle_time(-alt, t_hours, before_noon=False)
+
+    fajr = sun_angle_time(m.fajr_angle, 5.0, True)
+    sunrise = sun_angle_time(0.833, 6.0, True)
+    dhuhr = noon_at(12.0)
+    asr = asr_time(m.asr_factor, 13.0)
+    maghrib = sun_angle_time(0.833, 18.0, False)
+    isha = math.nan if m.isha_mins > 0 else sun_angle_time(m.isha_angle, 18.0, False)
+
+    # Polar day / night: no sunrise or sunset at all -> fall back to solar noon +/- 6 h.
+    if math.isnan(sunrise):
+        sunrise = dhuhr - 6.0
+    if math.isnan(maghrib):
+        maghrib = dhuhr + 6.0
+    if math.isnan(asr):
+        asr = (dhuhr + maghrib) / 2.0
+
+    # High-latitude adjustment (angle-based): Fajr / Isha may be at most
+    # angle/60 of the night away from sunrise / sunset.
+    night = (sunrise - maghrib) % 24.0
+    fajr_portion = m.fajr_angle / 60.0 * night
+    if math.isnan(fajr) or (sunrise - fajr) % 24.0 > fajr_portion:
+        fajr = sunrise - fajr_portion
+    if m.isha_mins > 0:
+        isha = maghrib + m.isha_mins / 60.0
+    else:
+        isha_portion = m.isha_angle / 60.0 * night
+        if math.isnan(isha) or (isha - maghrib) % 24.0 > isha_portion:
+            isha = maghrib + isha_portion
+
+    shift = tz_hours - lon / 15.0  # local mean time -> local clock time
     return {
-        "fajr": fajr,
-        "sunrise": sunrise,
-        "dhuhr": dhuhr,
-        "asr": asr,
-        "maghrib": maghrib,
-        "isha": isha,
+        "fajr": fajr + shift,
+        "sunrise": sunrise + shift,
+        "dhuhr": dhuhr + shift,
+        "asr": asr + shift,
+        "maghrib": maghrib + shift,
+        "isha": isha + shift,
     }
 
 
@@ -243,14 +287,30 @@ class PrayerState:
         self.clear_selection()
 
     def schedule_snapshot(self, dt: datetime.datetime | None = None, clock_12h: bool = True) -> dict:
+        # ``tzinfo`` None means "the system's local zone" (DST-aware via astimezone()).
+        tzinfo = dt.tzinfo if (dt is not None and dt.tzinfo is not None) else None
         if dt is None:
             dt = datetime.datetime.now().astimezone()
         elif dt.tzinfo is None:
             dt = dt.astimezone()
         preset = get_city_preset(self.city)
-        tz_h = local_tz_offset_hours(dt)
         today = dt.date()
-        hrs = compute_prayer_hours(today, preset.lat, preset.lon, tz_h, preset.method)
+
+        def local_dt(day: datetime.date, hh: int, mm: int) -> datetime.datetime:
+            naive = datetime.datetime.combine(day, datetime.time(hh, mm))
+            return naive.astimezone() if tzinfo is None else naive.replace(tzinfo=tzinfo)
+
+        def hours_for(day: datetime.date) -> dict[str, float]:
+            # UTC offset in force on that day (taken at noon), so DST changes are honoured
+            tz_h = local_tz_offset_hours(local_dt(day, 12, 0))
+            return compute_prayer_hours(day, preset.lat, preset.lon, tz_h, preset.method)
+
+        def secs_until(target: datetime.datetime) -> int:
+            # compare in UTC: same-tzinfo subtraction would ignore a DST change in between
+            utc = datetime.timezone.utc
+            return max(0, int((target.astimezone(utc) - dt.astimezone(utc)).total_seconds()))
+
+        hrs = hours_for(today)
 
         now_sec = dt.hour * 3600 + dt.minute * 60 + dt.second
         five_secs: list[int] = []
@@ -260,20 +320,23 @@ class PrayerState:
 
         next_idx = 0
         rem_sec = 0
+        next_hours = hrs[FIVE_PRAYERS[0][0]]
         found = False
         for i, psec in enumerate(five_secs):
             if psec > now_sec:
                 next_idx = i
-                rem_sec = psec - now_sec
+                hh, mm = divmod(psec // 60, 60)
+                rem_sec = secs_until(local_dt(today, hh, mm))
+                next_hours = hrs[FIVE_PRAYERS[i][0]]
                 found = True
                 break
         if not found:
             # Next prayer is tomorrow's Fajr
             next_idx = 0
             tmr = today + datetime.timedelta(days=1)
-            tmr_hrs = compute_prayer_hours(tmr, preset.lat, preset.lon, tz_h, preset.method)
-            f_hh, f_mm = hours_to_hm(tmr_hrs["fajr"])
-            rem_sec = (24 * 3600 - now_sec) + (f_hh * 3600 + f_mm * 60)
+            next_hours = hours_for(tmr)["fajr"]
+            f_hh, f_mm = hours_to_hm(next_hours)
+            rem_sec = secs_until(local_dt(tmr, f_hh, f_mm))
 
         return {
             "city": preset.name,
@@ -285,8 +348,8 @@ class PrayerState:
             "next_code": FIVE_PRAYERS[next_idx][1],
             "next_name": FIVE_PRAYERS[next_idx][2],
             "next_ar": FIVE_PRAYERS[next_idx][3],
-            "next_time_12h": fmt_prayer_time(hrs[FIVE_PRAYERS[next_idx][0]], clock_12h=True, include_ampm=True),
-            "next_time_24h": fmt_prayer_time(hrs[FIVE_PRAYERS[next_idx][0]], clock_12h=False, include_ampm=False),
+            "next_time_12h": fmt_prayer_time(next_hours, clock_12h=True, include_ampm=True),
+            "next_time_24h": fmt_prayer_time(next_hours, clock_12h=False, include_ampm=False),
             "remaining_s": rem_sec,
             "five_secs": five_secs,
             "now_sec": now_sec,
@@ -389,7 +452,11 @@ def render_prayers(
 
     mid_x = badge_w + 2
     mid_w = max(20, (WIDTH - 2 - cw) - mid_x)
-    c.pango_text(mid_x, -2, f"صلاة {ar_name}", width=mid_w, font_desc="Noto Sans Arabic UI Bold 8", center=True)
+    if pango_available():
+        c.pango_text(mid_x, -2, f"صلاة {ar_name}", width=mid_w, font_desc="Noto Sans Arabic UI Bold 8", center=True)
+    else:
+        # no PangoCairo: the BDF font has no Arabic glyphs, so show the English name
+        c.text_center(0, en_name, "5x8", x0=mid_x, x1=mid_x + mid_w)
     c.hline(0, 9, WIDTH, 1)
 
     # 2. Hero Countdown Row (y = 11..21)
@@ -410,7 +477,7 @@ def render_prayers(
     rs = rem % 60
     cd_str = f"-{rh:02d}:{rm:02d}:{rs:02d}"
     cd_w = font("5x8").text_width(cd_str) + 6
-    cd_x = WIDTH - cd_w
+    cd_x = WIDTH - cd_w - 1
     c.rect(cd_x + 1, 11, cd_w - 2, 11, fill=True, v=1)
     c.vline(cd_x, 12, 9, 1)
     c.vline(cd_x + cd_w - 1, 12, 9, 1)

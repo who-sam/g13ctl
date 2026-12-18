@@ -20,7 +20,7 @@ def _read(path: str) -> str | None:
 
 
 def _hwmon(name: str) -> str | None:
-    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
         if _read(os.path.join(d, "name")) == name:
             return d
     return None
@@ -49,11 +49,11 @@ class Stats:
         self.hist: deque[float] = deque(maxlen=history)
         self.cpu_hwmon = next((h for h in map(_hwmon, self.CPU_TEMP_SENSORS) if h), None)
         self.gpu_hwmon = next((h for h in map(_hwmon, self.GPU_TEMP_SENSORS) if h), None)
-        busy = glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")
+        busy = sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"))
         if not busy:
-            busy = glob.glob("/sys/class/drm/card*/gt_busy_percent")
+            busy = sorted(glob.glob("/sys/class/drm/card*/gt_busy_percent"))
         self.gpu_busy = busy[0] if busy else None
-        vram = glob.glob("/sys/class/drm/card*/device/mem_info_vram_total")
+        vram = sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_total"))
         self.gpu_dev = os.path.dirname(vram[0]) if vram else (os.path.dirname(busy[0]) if busy else None)
         self._has_nvidia_smi = bool(
             not self.gpu_busy and not self.gpu_dev and shutil.which("nvidia-smi")
@@ -61,8 +61,13 @@ class Stats:
         self._nv_cache: tuple[float, float | None, float | None] = (0.0, None, None)
 
     def _cpu(self) -> float:
-        line = (_read("/proc/stat") or "").splitlines()[0].split()
-        vals = list(map(int, line[1:]))
+        lines = (_read("/proc/stat") or "").splitlines()
+        try:
+            vals = list(map(int, lines[0].split()[1:]))
+        except (IndexError, ValueError):
+            return 0.0
+        if len(vals) < 4:
+            return 0.0
         idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
         total = sum(vals[:8])
         prev = self._prev_cpu
@@ -113,8 +118,10 @@ class Stats:
         info = {}
         for ln in (_read("/proc/meminfo") or "").splitlines():
             k, _, rest = ln.partition(":")
-            info[k] = int(rest.split()[0])
-        total = info.get("MemTotal", 1)
+            f = rest.split()
+            if f and f[0].isdigit():
+                info[k] = int(f[0])
+        total = info.get("MemTotal", 0) or 1
         avail = info.get("MemAvailable", total)
         used = total - avail
         return used / total, used / 1024 / 1024
@@ -127,6 +134,8 @@ class Stats:
             if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr")):
                 continue
             f = rest.split()
+            if len(f) < 9 or not (f[0].isdigit() and f[8].isdigit()):
+                continue
             rx += int(f[0])
             tx += int(f[8])
         now = time.monotonic()
@@ -135,7 +144,9 @@ class Stats:
         if not prev or now <= prev[0]:
             return 0.0, 0.0
         dt = now - prev[0]
-        return (rx - prev[1]) / dt, (tx - prev[2]) / dt
+        # an interface going away (VPN down, USB tether unplugged) shrinks the
+        # totals: clamp instead of showing a negative rate on the LCD
+        return max(0.0, (rx - prev[1]) / dt), max(0.0, (tx - prev[2]) / dt)
 
     def _gpu(self) -> float | None:
         if self.gpu_busy:

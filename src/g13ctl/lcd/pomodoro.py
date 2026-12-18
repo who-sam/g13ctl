@@ -16,6 +16,8 @@ PHASE_LONG_BREAK = "long_break"
 
 FOCUS_PRESETS = [15, 20, 25, 30, 45, 60]
 BREAK_PRESETS = [5, 10, 15, 20, 30]
+#: the big MM:SS readout has room for two minute digits only
+MAX_MINUTES = 99
 
 # Custom heavy bevelled 10x17 hardware chronometer digits
 BIG_DIGITS: dict[str, list[str]] = {
@@ -229,13 +231,17 @@ class PomodoroState:
 
     # Bottom dock selection (◄ / ► moves it, click presses it):
     #   0 = START / PAUSE
-    #   1 = DURATION (click cycles presets)
-    #   2 = RESET
-    #   3 = SKIP to the next phase (labelled with that phase)
+    #   1 = SKIP to the next phase
+    #   2 = DURATION (click cycles presets, keeps the time already done)
+    #   3 = RESET (asks for a second click first when there is progress to lose)
     selected_idx: int = 0
 
     last_action_hint: str = ""
     last_action_until: float = 0.0
+    #: monotonic deadline of a pending "click RESET again to confirm"
+    reset_armed_until: float = 0.0
+    #: what just finished, shown until the next phase is started ("" = nothing)
+    finished_note: str = ""
 
     def phase_label(self) -> str:
         if self.phase == PHASE_FOCUS:
@@ -271,6 +277,13 @@ class PomodoroState:
     def move(self, delta: int, now: float | None = None) -> None:
         """◄ / ►: move the dock selection (clamped, no wrap-around)."""
         self.selected_idx = max(0, min(3, self.selected_idx + delta))
+        self.reset_armed_until = 0.0
+
+    def has_progress(self) -> bool:
+        return self.running or self.remaining_s < self.total_s - 0.5
+
+    def reset_armed(self, now: float) -> bool:
+        return now < self.reset_armed_until
 
     def activate(self, now: float | None = None) -> None:
         """Click: press the selected dock button."""
@@ -278,11 +291,23 @@ class PomodoroState:
         if self.selected_idx == 0:
             self.toggle(now)
         elif self.selected_idx == 1:
-            self.cycle_preset(now)
+            self.skip(now)
         elif self.selected_idx == 2:
-            self.reset(now)
+            self.cycle_preset(now)
         else:
-            self.next_phase(now, auto_start=False, completed=False)
+            # Resetting throws away time already done, so with progress on the
+            # clock the first click only asks; a second click within 3 s resets.
+            if self.has_progress() and not self.reset_armed(now):
+                self.reset_armed_until = now + 3.0
+                self._set_hint("AGAIN=RESET", now)
+                return
+            self.reset(now)
+
+    def skip(self, now: float | None = None) -> None:
+        """Jump to the next phase, keeping running if the timer was running."""
+        now = time.monotonic() if now is None else now
+        self.next_phase(now, auto_start=self.running, completed=False)
+        self._set_hint("SKIPPED", now)
 
     def cycle_preset(self, now: float | None = None, step: int = 1) -> None:
         now = time.monotonic() if now is None else now
@@ -297,23 +322,33 @@ class PomodoroState:
 
     def set_duration_minutes(self, mins: int, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
-        mins = max(1, min(120, mins))
+        mins = max(1, min(MAX_MINUTES, mins))
         if self.phase == PHASE_FOCUS:
             self.focus_mins = mins
         elif self.phase == PHASE_SHORT_BREAK:
             self.short_break_mins = mins
         else:
             self.long_break_mins = mins
+        # Keep the time already done: changing 25 -> 30 minutes ten minutes in
+        # leaves 20 to go, not a fresh 30. Never drop below a few seconds, so a
+        # shorter length than what's done finishes the phase right away.
+        if self.running:
+            self.tick(now)
+        done = max(0.0, self.total_s - self.remaining_s)
         self.total_s = mins * 60.0
-        self.remaining_s = self.total_s
+        self.remaining_s = max(3.0 if done else self.total_s, self.total_s - done)
         if self.running:
             self.last_tick = now
-        self._set_hint(f"SET {mins}M", now)
+        self._set_hint(f"{mins} MIN", now)
 
     def toggle(self, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
+        if self.running:
+            self.tick(now)
         self.running = not self.running
         self.last_tick = now if self.running else None
+        self.finished_note = ""
+        self.reset_armed_until = 0.0
         self._set_hint("RUNNING" if self.running else "PAUSED", now)
         return self.running
 
@@ -321,10 +356,13 @@ class PomodoroState:
         now = time.monotonic() if now is None else now
         self.running = True
         self.last_tick = now
+        self.finished_note = ""
         self._set_hint("RUNNING", now)
 
     def pause(self, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
+        if self.running:
+            self.tick(now)
         self.running = False
         self.last_tick = None
         self._set_hint("PAUSED", now)
@@ -333,6 +371,8 @@ class PomodoroState:
         now = time.monotonic() if now is None else now
         self.running = False
         self.last_tick = None
+        self.reset_armed_until = 0.0
+        self.finished_note = ""
         self.total_s = self.default_duration_for(self.phase)
         self.remaining_s = self.total_s
         self._set_hint("RESET", now)
@@ -341,7 +381,10 @@ class PomodoroState:
         now = time.monotonic() if now is None else now
         delta_s = delta_mins * 60.0
         at_full = abs(self.remaining_s - self.total_s) < 1.5
-        self.remaining_s = max(60.0, min(120 * 60.0, self.remaining_s + delta_s))
+        new_rem = min(MAX_MINUTES * 60.0, self.remaining_s + delta_s)
+        # never below one minute -- but "-1" must not *add* time when less than a minute is left
+        floor = min(60.0, self.remaining_s) if delta_s < 0 else 60.0
+        self.remaining_s = max(floor, new_rem)
         if at_full or self.remaining_s > self.total_s:
             self.total_s = self.remaining_s
             new_m = max(1, int(round(self.total_s / 60.0)))
@@ -389,6 +432,8 @@ class PomodoroState:
         self.remaining_s = self.total_s
         self.running = auto_start
         self.last_tick = now if auto_start else None
+        self.reset_armed_until = 0.0
+        self.finished_note = ""
         self._set_hint(self.phase_label().split()[0], now)
         return msg
 
@@ -405,7 +450,9 @@ class PomodoroState:
         self.last_tick = now
         self.remaining_s -= dt
         if self.remaining_s <= 0.0:
+            finished = "FOCUS DONE" if self.phase == PHASE_FOCUS else "BREAK OVER"
             title, body = self.next_phase(now=now, auto_start=False, completed=True)
+            self.finished_note = finished
             self._set_hint("DONE!", now)
             if on_complete:
                 on_complete(title, body)
@@ -419,6 +466,56 @@ class PomodoroState:
                 pass
             return True
         return False
+
+
+_SAVED_FIELDS = (
+    "focus_mins", "short_break_mins", "long_break_mins", "sessions_per_set",
+    "phase", "session_idx", "total_completed", "total_s", "selected_idx", "finished_note",
+)
+
+
+def pomodoro_to_dict(st: PomodoroState, now: float, wall: float) -> dict:
+    """The timer as plain data, so it survives a daemon restart.
+
+    A running timer is stored as the wall-clock time it ends at: the daemon may
+    be down for a while, and the countdown should have carried on meanwhile."""
+    st.tick(now)
+    d = {k: getattr(st, k) for k in _SAVED_FIELDS}
+    d["running"] = st.running
+    d["remaining_s"] = round(st.remaining_s, 1)
+    if st.running:
+        d["ends_at"] = round(wall + st.remaining_s, 1)
+    return d
+
+
+def pomodoro_from_dict(d: dict, now: float, wall: float) -> PomodoroState:
+    st = PomodoroState()
+    for k in _SAVED_FIELDS:
+        want = (int, float) if k == "total_s" else type(getattr(st, k))
+        if k in d and isinstance(d[k], want) and not isinstance(d[k], bool):
+            setattr(st, k, d[k])
+    st.total_s = max(60.0, float(st.total_s))
+    if st.phase not in (PHASE_FOCUS, PHASE_SHORT_BREAK, PHASE_LONG_BREAK):
+        st.phase = PHASE_FOCUS
+    st.selected_idx = max(0, min(3, int(st.selected_idx)))
+    st.sessions_per_set = max(1, int(st.sessions_per_set))
+    st.session_idx = max(1, min(st.sessions_per_set, int(st.session_idx)))
+    rem = d.get("remaining_s", st.total_s)
+    st.remaining_s = float(rem) if isinstance(rem, (int, float)) else st.total_s
+    if d.get("running") and isinstance(d.get("ends_at"), (int, float)):
+        left = float(d["ends_at"]) - wall
+        if left > 0:
+            st.remaining_s = left
+            st.running = True
+            st.last_tick = now
+        else:
+            # It ran out while the daemon was down: land on the next phase, paused.
+            finished = "FOCUS DONE" if st.phase == PHASE_FOCUS else "BREAK OVER"
+            st.next_phase(now, auto_start=False, completed=True)
+            st.finished_note = finished
+    st.remaining_s = max(0.0, min(st.remaining_s, st.total_s))
+    st.last_action_hint, st.last_action_until = "", 0.0
+    return st
 
 
 def _draw_big_time(c: Canvas, x: int, y: int, mm: int, ss: int, show_colon: bool = True) -> int:
@@ -478,7 +575,7 @@ def _draw_pill(c: Canvas, x: int, y: int, w: int, h: int, label: str, selected: 
         c.vline(x + w - 1, y + 1, h - 2, 1)
 
     tw = font("5x8").text_width(label)
-    icon_w = 6 if icon_type else 0
+    icon_w = {"skip": 9}.get(icon_type, 6 if icon_type else 0)
     total_w = tw + icon_w
     tx = x + (w - total_w) // 2
     ty = y  # 5x8 glyphs occupy rows 2..8, so y aligns 2px from top and 2px from bottom in h=11
@@ -489,6 +586,16 @@ def _draw_pill(c: Canvas, x: int, y: int, w: int, h: int, label: str, selected: 
             for dx in range(row_w):
                 c.set(tx + dx, y + 3 + dy, fg)
         tx += 5
+    elif icon_type == "skip":
+        # label, then a >>| glyph after it
+        c.text(tx, ty, label, "5x8", v=fg)
+        gx = tx + tw + 2
+        for k in (0, 3):
+            for dy in range(5):
+                for dx in range(3 - abs(dy - 2)):
+                    c.set(gx + k + dx, y + 3 + dy, fg)
+        c.vline(gx + 6, y + 3, 5, fg)
+        return
     elif icon_type == "pause":
         c.rect(tx, y + 3, 1, 5, fill=True, v=fg)
         c.rect(tx + 2, y + 3, 1, 5, fill=True, v=fg)
@@ -545,6 +652,10 @@ def render_pomodoro(
     # Right column (x = 88..159): Status / Action Hint + Percentage + Progress Bar
     if now < state.last_action_until and state.last_action_hint:
         status_str = state.last_action_hint
+    elif state.reset_armed(now):
+        status_str = "AGAIN=RESET"
+    elif state.finished_note and not state.running:
+        status_str = state.finished_note
     elif state.running:
         status_str = "RUNNING"
     elif rem < int(round(state.total_s)):
@@ -559,12 +670,11 @@ def render_pomodoro(
     c.bar(88, 22, 71, 6, frac)
 
     # 3. Bottom Interactive Joystick Dock (y = 32..42, h = 11)
-    next_mode_lbl = "BREAK" if state.phase == PHASE_FOCUS else "FOCUS"
     pills = [
         ("PAUSE" if state.running else "START", "pause" if state.running else "play"),
-        (f"{state.current_target_mins()}m", ""),
-        ("RESET", ""),
-        (next_mode_lbl, ""),
+        ("SKIP", "skip"),
+        (f"{state.current_target_mins()}M", ""),
+        ("SURE?" if state.reset_armed(now) else "RESET", ""),
     ]
     for i, (lbl, ico) in enumerate(pills):
         px = i * 40

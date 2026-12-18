@@ -184,11 +184,13 @@ class Canvas:
         ``align`` can be ``'auto'`` (physical right if text has RTL, else physical left),
         ``'left'`` (always physical left), or ``'right'`` (always physical right).
         """
-        ctx = _pango_context()
-        if ctx is None or not s:
-            return self.text(x, y, s, "5x8", v=v)
-        Pango, PangoCairo, cairo, opts = ctx
         box_w = (self.w - x) if width is None else width
+        if not s or box_w <= 0:
+            return 0
+        ctx = _pango_context()
+        if ctx is None:
+            return self._fallback_text(x, y, s, box_w, v, center, align)
+        Pango, PangoCairo, cairo, opts = ctx
         surf = cairo.ImageSurface(cairo.FORMAT_A8, max(1, box_w), self.h)
         cr = cairo.Context(surf)
         cr.set_font_options(opts)
@@ -225,6 +227,28 @@ class Canvas:
                 if buf[row_off + rx] > 110:
                     self.set(x + rx, y + ry, v)
         return ink.height
+
+    def _fallback_text(self, x: int, y: int, s: str, box_w: int, v: int, center: bool, align: str) -> int:
+        """BDF stand-in for ``pango_text`` when PangoCairo is missing: wraps / truncates
+        to the box instead of spilling across the screen. Returns the drawn height."""
+        f = font("5x8")
+        y = max(0, y)
+        lines = [ln for ln in wrap(s, box_w) if ln] or [""]
+        max_lines = max(1, (self.h - y) // f.height)
+        lines = lines[:max_lines]
+        right = has_rtl(s) if align == "auto" else (align == "right")
+        sub = Canvas(box_w, f.height * len(lines))
+        for i, ln in enumerate(lines):
+            while ln and f.text_width(ln) > box_w:
+                ln = ln[:-1]
+            tw = f.text_width(ln)
+            lx = (box_w - tw) // 2 if center else ((box_w - tw) if right else 0)
+            sub.text(lx, i * f.height, ln, "5x8")
+        for yy in range(sub.h):
+            for xx in range(sub.w):
+                if sub.px[yy * sub.w + xx]:
+                    self.set(x + xx, y + yy, v)
+        return sub.h
 
     # -- export -------------------------------------------------------------
     def to_bits(self) -> bytes:
@@ -273,6 +297,11 @@ def wrap(text: str, max_px: int, fnt: str = "5x8") -> list[str]:
     while lines and lines[-1] == "":
         lines.pop()
     return lines
+
+
+def pango_available() -> bool:
+    """True when PangoCairo can be used for shaped (Arabic / RTL / Unicode) text."""
+    return _pango_context() is not None
 
 
 @lru_cache(maxsize=1)

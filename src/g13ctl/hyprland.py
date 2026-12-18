@@ -20,8 +20,15 @@ def socket_path() -> str | None:
         if os.path.exists(p):
             return p
     # running under systemd --user the env var may be missing: pick newest instance
-    cands = glob.glob(os.path.join(rt, "hypr", "*", ".socket2.sock"))
-    return max(cands, key=os.path.getmtime) if cands else None
+    best: tuple[float, str] | None = None
+    for c in glob.glob(os.path.join(rt, "hypr", "*", ".socket2.sock")):
+        try:
+            m = os.path.getmtime(c)
+        except OSError:  # instance exited between glob and stat
+            continue
+        if best is None or m > best[0]:
+            best = (m, c)
+    return best[1] if best else None
 
 
 def parse_event(line: str) -> tuple[str, str] | None:
@@ -58,16 +65,28 @@ class HyprlandWatcher:
             if not path:
                 await asyncio.sleep(5)
                 continue
+            writer = None
             try:
-                reader, writer = await asyncio.open_unix_connection(path)
+                reader, writer = await asyncio.open_unix_connection(path, limit=1 << 20)
                 log.info("connected to hyprland events")
-                async for raw in reader:
+                while True:
+                    try:
+                        raw = await reader.readline()
+                    except ValueError:  # absurdly long line (window title): skip it
+                        continue
+                    if not raw:
+                        break
                     ev = parse_event(raw.decode(errors="replace").rstrip("\n"))
                     if ev:
-                        self.on_focus(*ev)
-                writer.close()
+                        try:
+                            self.on_focus(*ev)
+                        except Exception:  # never let a callback bug end auto-switching
+                            log.exception("window focus handler failed")
             except asyncio.CancelledError:
                 raise
             except OSError as e:
                 log.debug("hyprland socket: %s", e)
+            finally:
+                if writer is not None:
+                    writer.close()
             await asyncio.sleep(2)

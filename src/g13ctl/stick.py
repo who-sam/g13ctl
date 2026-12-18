@@ -126,3 +126,16 @@ class Stick:
         if self.task and not self.task.done():
             self.task.cancel()
         self.release_dirs()
+
+    def set_ranges(self, xlo: int, xhi: int, ylo: int, yhi: int) -> None:
+        """Use the device's real axis ranges (from EVIOCGABS) for normalisation."""
+        if xhi > xlo and yhi > ylo:
+            self.xlo, self.xhi, self.ylo, self.yhi = xlo, xhi, ylo, yhi
+
+    def center(self) -> None:
+        """Forget the last deflection (device gone): stop the mouse loop, release
+        direction keys. Otherwise a stick held at unplug time keeps "deflected"
+        and LCD navigation auto-repeats forever."""
+        self.stop()
+        self.x = self.y = 0.0
+        self._frac = [0.0, 0.0]

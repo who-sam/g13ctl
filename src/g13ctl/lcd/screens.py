@@ -284,7 +284,7 @@ class ScreenManager:
         elif action == "reset":
             p.reset(now)
         elif action == "skip":
-            p.next_phase(now, auto_start=False, completed=False)
+            p.skip(now)
         elif action == "prev":
             p.prev_phase(now)
         elif action == "preset":
@@ -362,12 +362,13 @@ class ScreenManager:
         """Switch screen. ``next`` / ``prev`` walk the rotation; ``dismiss`` only
         dismisses the top overlay (it never changes the screen)."""
         if name in ("next", "prev"):
-            rot = self.rotation
+            rot = [s for s in self.rotation if s in SCREENS] or list(SCREENS)
             if self.screen in rot:
                 i = rot.index(self.screen) + (1 if name == "next" else -1)
                 self.screen = rot[i % len(rot)]
             else:
-                self.screen = rot[0]
+                # current screen isn't in the rotation (e.g. picked via an L-key)
+                self.screen = rot[0] if name == "next" else rot[-1]
             self.profile_sel = None
         elif name == "dismiss":
             self.dismiss()
@@ -451,7 +452,7 @@ class ScreenManager:
         bx, bw, tx = 18, 72, 94
 
         def row(y: int, label: str, frac: float | None, text: str) -> None:
-            c.text(0, y, label)
+            c.text(1, y, label)
             if frac is None:
                 c.rect(bx, y + 1, bw, 7)
                 c.text_center(y, "---", x0=bx, x1=bx + bw)
@@ -466,7 +467,7 @@ class ScreenManager:
         row(19, "GPU", s.gpu, (f"{s.gpu * 100:3.0f}% " if s.gpu is not None else "") + temp(s.gpu_temp))
         row(27, "RAM", s.ram, f"{s.ram * 100:3.0f}% {s.ram_used_gb:4.1f}G")
         y = 35
-        c.text(0, y, "NET")
+        c.text(1, y, "NET")
         icon(c, bx, y + 3, ARROW_DOWN)
         c.text(bx + 7, y, human_rate(s.net_rx))
         icon(c, bx + 40, y + 3, ARROW_UP)
@@ -484,25 +485,27 @@ class ScreenManager:
     def _draw_profile(self, c: Canvas, now: float, wall) -> None:
         p = self.profile
         self._header(c, "PROFILE" + (" (AUTO)" if p.auto else ""), wall)
-        c.text(0, 12, fit(p.name, 100, "8x16"), "8x16")
+        c.text(2, 12, fit(p.name, 104, "8x16"), "8x16")
         mode = STICK_MODE_SHORT.get(p.stick_mode, p.stick_mode.upper())
         c.text_right(WIDTH - 1, 12, "STICK")
         c.text_right(WIDTH - 1, 20, mode)
         sel = self.profile_sel
         for i in range(3):
             name = p.slots[i] if i < len(p.slots) else None
-            x, w = i * 54, 52 if i < 2 else 52
-            label = fit(f"M{i + 1} {name}" if name else f"M{i + 1} -", w - 4)
+            x, w = i * 54, 52
             active = name is not None and p.slot == i
             focused = sel == i and not active
+            fg = 0 if active else 1
             if active:
                 c.rect(x, 31, w, 12, fill=True)
-                c.text(x + 2, 33, label, v=0)
             else:
                 c.rect(x, 31, w, 12)
                 if focused:
                     c.rect(x + 1, 32, w - 2, 10)
-                c.text(x + 2, 33, label)
+            # slot digit | name: a divider instead of "M1 " leaves room for the name
+            c.text(x + 2, 33, str(i + 1), v=fg)
+            c.vline(x + 9, 33, 8, fg)
+            c.text(x + 12, 33, fit(name, w - 14) if name else "-", v=fg)
 
     def _draw_screensaver(self, c: Canvas, now: float, _wall) -> None:
         render_screensaver(c, now, self.screensaver_effect)
